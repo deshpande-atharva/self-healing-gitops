@@ -29,12 +29,24 @@ Grafana and Prometheus are reached by `kubectl port-forward` (steps 3, 6).
 ## 2. Build and load the images
 
 ```bash
-docker build -t gitops-platform:0.1.0 .
+docker build -t gitops-platform:0.1.1 .
 docker build -t gitops-demo-app:v1 demo-app/
 docker build -t gitops-demo-app:v2 demo-app/
-kind load docker-image gitops-platform:0.1.0 --name gitops-demo
-kind load docker-image gitops-demo-app:v1 --name gitops-demo
-kind load docker-image gitops-demo-app:v2 --name gitops-demo
+```
+
+The chart and the desired-state manifests reference the `ghcr.io`
+image names, and those images are not published to GHCR — so retag
+your local builds to the names the manifests expect, then load those
+into kind (`pullPolicy` is `IfNotPresent`, so kind uses the loaded
+copies and never tries to download them):
+
+```bash
+docker tag gitops-platform:0.1.1 ghcr.io/deshpande-atharva/self-healing-gitops:0.1.1
+docker tag gitops-demo-app:v1 ghcr.io/deshpande-atharva/gitops-demo-app:v1
+docker tag gitops-demo-app:v2 ghcr.io/deshpande-atharva/gitops-demo-app:v2
+kind load docker-image ghcr.io/deshpande-atharva/self-healing-gitops:0.1.1 --name gitops-demo
+kind load docker-image ghcr.io/deshpande-atharva/gitops-demo-app:v1 --name gitops-demo
+kind load docker-image ghcr.io/deshpande-atharva/gitops-demo-app:v2 --name gitops-demo
 ```
 
 Note: `v1` and `v2` are the same image here (the demo app has one
@@ -177,3 +189,14 @@ kind delete cluster --name gitops-demo
   service first: `kubectl -n monitoring port-forward svc/prometheus-kube-prometheus-prometheus 9090:9090`).
 - **Error rate stays "no data"**: the `/metrics` fallback needs real
   request traffic in the window — run the traffic loop in step 6.
+- **Platform pod stuck in `ImagePullBackOff` / `ErrImagePull`**: the
+  image name does not match what is loaded. The chart and manifests
+  reference the `ghcr.io` names — make sure you ran the retag + load
+  commands in step 2 (the local `gitops-platform` / `gitops-demo-app`
+  tags alone are not enough).
+- **Reconcile ticks fail with
+  `V1Service.__init__() got an unexpected keyword argument
+  'apiVersion'`**: fixed in image 0.1.1 — the manifest helper was
+  passing the camelCase `apiVersion` key to the generated client
+  models, which only accept `api_version`. Pull the latest image and
+  rebuild/reload if you see this on an older tag.

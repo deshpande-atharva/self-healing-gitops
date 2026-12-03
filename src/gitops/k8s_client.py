@@ -289,6 +289,14 @@ class RealClusterClient(ClusterClient):
 
 
 def _strip_unknown(manifest: dict) -> dict:
-    """Drop keys the generated client models do not accept at top level."""
-    keep = {"apiVersion", "kind", "metadata", "spec"}
+    """Drop keys the generated client models do not accept at top level.
+
+    The manifests carry ``apiVersion`` (camelCase), but the generated
+    models take ``api_version`` — passing ``apiVersion`` raises
+    ``TypeError: V1Service.__init__() got an unexpected keyword argument
+    'apiVersion'`` and fails every reconcile tick. ``kind`` is a valid
+    kwarg (same spelling), and the API server does not need apiVersion
+    in the body of a namespaced create/replace call.
+    """
+    keep = {"kind", "metadata", "spec"}
     return {k: v for k, v in manifest.items() if k in keep}

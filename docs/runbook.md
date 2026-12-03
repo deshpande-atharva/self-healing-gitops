@@ -71,6 +71,10 @@ Create the dashboard ConfigMap and confirm Grafana picks it up:
 kubectl -n monitoring create configmap gitops-dashboard \
   --from-file=monitoring/grafana-dashboard.json \
   --dry-run=client -o yaml | kubectl apply -f -
+# The Grafana sidecar only loads ConfigMaps labeled grafana_dashboard=1
+# (see monitoring/prometheus-values.yaml) — without this label the
+# dashboard never appears in the UI:
+kubectl -n monitoring label configmap gitops-dashboard grafana_dashboard="1" --overwrite
 ```
 
 ## 4. Deploy the platform

@@ -29,7 +29,7 @@ Grafana and Prometheus are reached by `kubectl port-forward` (steps 3, 6).
 ## 2. Build and load the images
 
 ```bash
-docker build -t gitops-platform:0.1.2 .
+docker build -t gitops-platform:0.1.3 .
 docker build -t gitops-demo-app:v1 demo-app/
 docker build -t gitops-demo-app:v2 demo-app/
 ```
@@ -41,10 +41,10 @@ into kind (`pullPolicy` is `IfNotPresent`, so kind uses the loaded
 copies and never tries to download them):
 
 ```bash
-docker tag gitops-platform:0.1.2 ghcr.io/deshpande-atharva/self-healing-gitops:0.1.2
+docker tag gitops-platform:0.1.3 ghcr.io/deshpande-atharva/self-healing-gitops:0.1.3
 docker tag gitops-demo-app:v1 ghcr.io/deshpande-atharva/gitops-demo-app:v1
 docker tag gitops-demo-app:v2 ghcr.io/deshpande-atharva/gitops-demo-app:v2
-kind load docker-image ghcr.io/deshpande-atharva/self-healing-gitops:0.1.2 --name gitops-demo
+kind load docker-image ghcr.io/deshpande-atharva/self-healing-gitops:0.1.3 --name gitops-demo
 kind load docker-image ghcr.io/deshpande-atharva/gitops-demo-app:v1 --name gitops-demo
 kind load docker-image ghcr.io/deshpande-atharva/gitops-demo-app:v2 --name gitops-demo
 ```
@@ -141,20 +141,27 @@ kubectl -n demo get deployments
 ```
 
 Expected: a CRITICAL alert ("rolled back demo-app…"), a `rollback`
-rollout record, and the deployment back on its previous revision.
-Clear the failure afterwards:
+rollout record, and the deployment back on its previous revision —
+and it STAYS there (the rollback pins the failing revision, so the
+reconciler does not re-apply it on the next tick). Clear the failure
+afterwards:
 
 ```bash
 curl -s -X POST http://localhost:8001/fail-off
 ```
 
+Note: a rollback needs a previous revision in the platform's state
+history — i.e. a real deploy or revision change must have happened
+since the platform (re)started. On a fresh start, run step 8's canary
+first (the promotion records the previous revision), or change the
+stable image once, before the fail test.
+
 ## 8. Demonstrate a canary
 
-Push a new canary image tag into desired state. Edit
-`desired-state/demo-app.yaml` (change the canary image to
-`gitops-demo-app:v2`), commit it to your manifests repo (or, for the
-local-dir mode, rebuild the platform image with the updated
-`desired-state/` and `helm upgrade`). Then:
+The canary image is already `gitops-demo-app:v2` in
+`desired-state/demo-app.yaml` (the stable is `v1`), so on the next
+reconcile tick the platform starts a canary automatically — no edit
+needed. Trigger a tick now and watch it:
 
 ```bash
 curl -s -X POST localhost:8080/api/deploy -H 'Content-Type: application/json' -d '{}'
@@ -166,6 +173,16 @@ then promotes (stable takes the `v2` image, canary scales to 0). To
 see a canary rollback instead, run `POST /fail-on` against a canary
 pod while the canary is in flight — the error rate crosses 5% and the
 canary scales to 0 with stable untouched.
+
+After the promotion, the stable is `v2` in the cluster but the
+desired-state file still says `v1`. That is the GitOps merge step:
+update the stable image to `v2` in `desired-state/demo-app.yaml`,
+rebuild the platform image with the updated `desired-state/` and
+`helm upgrade` (same tag — delete the platform pod so it picks up the
+rebuilt image: `kubectl -n gitops delete pod -l app.kubernetes.io/name=gitops-platform`).
+Until the merge, the promotion is pinned: the reconciler will not
+revert it to `v1`, and no new canary starts. To run a fresh canary
+later, change the canary image to a new tag (e.g. `v3`).
 
 ## 9. Manual rollback via the API
 
@@ -211,3 +228,16 @@ kind delete cluster --name gitops-demo
 - **Grafana "Reconcile runs" panel stays at 0 / "No data"**: fixed in
   image 0.1.2 — the counter is now incremented on every reconcile
   tick (background and manual), not only on manual `POST /api/deploy`.
+- **A `deploy` rollout is recorded on every tick / the canary warning
+  repeats every 30s**: fixed in image 0.1.3 — the revision read back
+  from the cluster never matched the desired one (the live object was
+  hashed from a stripped-down manifest), and the canary check looked
+  up the canary's own name instead of the stable deployment. The
+  platform now stamps the revision as an annotation, stores the full
+  live manifest for rollbacks, and compares the canary image against
+  the stable deployment.
+- **A rollback is undone on the next tick / a canary re-starts right
+  after promoting**: fixed in image 0.1.3 — the reconciler now pins
+  the superseded desired revision after a rollback or a promotion, so
+  it does not re-apply it. The pin clears when the desired state is
+  updated to the pinned-out version (step 8's merge step).

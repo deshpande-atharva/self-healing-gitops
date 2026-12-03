@@ -157,7 +157,27 @@ class CanaryEngine:
         canary = self.client.get_deployment(cs.namespace, cs.canary_name)
         stable = self.client.get_deployment(cs.namespace, cs.deployment)
         if canary is not None and stable is not None:
-            manifest = dict(stable.manifest)
+            # Record the pre-promotion revision so a later rollback can
+            # restore it: promotion is a deploy, and without a history
+            # entry there is nothing to roll back to. Deep-copy: the
+            # promotion below mutates the manifest in place, and a
+            # shallow copy would rewrite the history entry's image too.
+            import copy
+
+            rec = self.state.get_deployment(cs.namespace, cs.deployment)
+            if rec is not None:
+                rec.history.append(
+                    {"revision": stable.revision, "image": stable.image,
+                     "manifest": copy.deepcopy(stable.manifest)}
+                )
+                # Pin the superseded desired revision so the reconciler
+                # does not revert the promotion on the next tick. The
+                # pin clears when the desired state is updated to the
+                # promoted image (the GitOps merge step) — until then
+                # the promoted version stays live and no new canary
+                # starts (its image now matches the stable's).
+                rec.pinned_revision = stable.revision
+            manifest = copy.deepcopy(stable.manifest)
             manifest["spec"]["template"]["spec"]["containers"][0]["image"] = canary.image
             manifest["spec"]["replicas"] = cs.total_replicas
             self.client.apply_deployment(cs.namespace, manifest)

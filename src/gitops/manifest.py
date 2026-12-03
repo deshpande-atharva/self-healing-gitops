@@ -9,6 +9,7 @@ health-checked or rolled back by the reconciler.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -38,8 +39,24 @@ class DesiredDeployment:
     @property
     def revision(self) -> str:
         """Short content hash of the manifest — the revision identity."""
-        blob = json.dumps(self.manifest, sort_keys=True).encode()
-        return hashlib.sha256(blob).hexdigest()[:12]
+        return revision_of(self.manifest)
+
+
+def revision_of(manifest: dict) -> str:
+    """Short content hash of a manifest — the revision identity.
+
+    Shared by DesiredDeployment.revision and the cluster client, which
+    stamps it as an annotation so the revision read back from the
+    cluster matches the desired one. The ``gitops/revision`` annotation
+    itself is stripped before hashing: a manifest read back from the
+    cluster carries the annotation, and hashing it would produce a
+    different value than the desired revision.
+    """
+    stripped = copy.deepcopy(manifest)
+    annotations = (stripped.get("metadata") or {}).get("annotations") or {}
+    annotations.pop("gitops/revision", None)
+    blob = json.dumps(stripped, sort_keys=True).encode()
+    return hashlib.sha256(blob).hexdigest()[:12]
 
 
 def load_desired_state(directory: str) -> tuple[list[DesiredDeployment], list[dict]]:

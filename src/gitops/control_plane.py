@@ -50,7 +50,7 @@ def create_app(settings: Settings | None = None, reconciler: Reconciler | None =
     app = FastAPI(
         title="Self-Healing GitOps Control Plane",
         description="Deploy status, rollouts, alerts, and deploy/rollback commands.",
-        version="0.1.2",
+        version="0.1.3",
     )
     app.state.settings = settings
     app.state.reconciler = reconciler

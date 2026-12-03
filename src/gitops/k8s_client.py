@@ -18,6 +18,8 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass, field
 
+from .manifest import revision_of
+
 
 @dataclass
 class PodInfo:
@@ -54,7 +56,17 @@ class ClusterClient:
         """
         raise NotImplementedError
 
-    def apply_deployment(self, namespace: str, manifest: dict) -> DeploymentInfo:
+    def apply_deployment(
+        self, namespace: str, manifest: dict, revision: str | None = None
+    ) -> DeploymentInfo:
+        """Create or replace a Deployment.
+
+        ``revision`` is the revision identity to stamp on the object
+        (annotation ``gitops/revision``). When omitted it is computed
+        from the manifest. Callers restoring a previous revision pass
+        that revision explicitly, so the object read back carries the
+        same revision the history entry recorded.
+        """
         raise NotImplementedError
 
     def apply_object(self, namespace: str, manifest: dict) -> None:
@@ -97,19 +109,16 @@ class FakeClusterClient(ClusterClient):
     def ensure_namespace(self, namespace: str) -> None:
         self.namespaces.add(namespace)
 
-    def apply_deployment(self, namespace: str, manifest: dict) -> DeploymentInfo:
-        import hashlib
-        import json
-
+    def apply_deployment(
+        self, namespace: str, manifest: dict, revision: str | None = None
+    ) -> DeploymentInfo:
         meta = manifest["metadata"]
         name = meta["name"]
         spec = manifest["spec"]
         containers = spec["template"]["spec"]["containers"]
         image = containers[0]["image"]
         replicas = int(spec.get("replicas", 1))
-        revision = hashlib.sha256(
-            json.dumps(manifest, sort_keys=True).encode()
-        ).hexdigest()[:12]
+        revision = revision or revision_of(manifest)
         key = self._key(namespace, name)
         existing = self.deployments.get(key)
         if existing is not None and existing.revision != revision:
@@ -212,12 +221,26 @@ class RealClusterClient(ClusterClient):
             if exc.status != 409:  # already exists — nothing to do
                 raise
 
-    def apply_deployment(self, namespace: str, manifest: dict) -> DeploymentInfo:
+    def apply_deployment(
+        self, namespace: str, manifest: dict, revision: str | None = None
+    ) -> DeploymentInfo:
         from kubernetes import client as k8s_client
         from kubernetes.client.rest import ApiException
 
         name = manifest["metadata"]["name"]
-        body = k8s_client.V1Deployment(**_strip_unknown(manifest))
+        # Stamp the revision as an annotation so _to_info reads back the
+        # same revision the caller intended. Hashing the live object
+        # would never match: the API server adds defaults (strategy,
+        # revisionHistoryLimit, ...) that the desired manifest lacks,
+        # so without the annotation the reconciler sees a "revision
+        # change" on every tick and re-applies forever. revision_of
+        # strips the annotation before hashing, so a manifest read back
+        # from the cluster hashes to the same value it was stamped with.
+        revision = revision or revision_of(manifest)
+        annotated = copy.deepcopy(manifest)
+        annotations = (annotated.get("metadata") or {}).setdefault("annotations", {})
+        annotations["gitops/revision"] = revision
+        body = k8s_client.V1Deployment(**_strip_unknown(annotated))
         try:
             resp = self.apps.create_namespaced_deployment(namespace, body)
         except ApiException as exc:
@@ -288,19 +311,17 @@ class RealClusterClient(ClusterClient):
 
     @staticmethod
     def _to_info(dep) -> DeploymentInfo:
-        import hashlib
-        import json
-
         spec = dep.spec
         containers = spec.template.spec.containers
         image = containers[0].image if containers else ""
-        manifest = {
-            "metadata": {"name": dep.metadata.name, "namespace": dep.metadata.namespace},
-            "spec": {"replicas": spec.replicas or 0},
-        }
-        revision = hashlib.sha256(
-            json.dumps(manifest, sort_keys=True).encode()
-        ).hexdigest()[:12]
+        annotations = dep.metadata.annotations or {}
+        revision = annotations.get("gitops/revision")
+        if revision is None:
+            # Deployment not created by this platform: fall back to a
+            # hash of its (reduced) identity so it still gets a
+            # revision — it will not match any desired revision, which
+            # is correct: a foreign Deployment is a change to apply.
+            revision = _reduced_revision(dep)
         return DeploymentInfo(
             name=dep.metadata.name,
             namespace=dep.metadata.namespace,
@@ -309,8 +330,47 @@ class RealClusterClient(ClusterClient):
             ready_replicas=dep.status.ready_replicas or 0,
             available_replicas=dep.status.available_replicas or 0,
             revision=revision,
-            manifest=manifest,
+            manifest=_live_manifest(dep),
         )
+
+
+def _live_manifest(dep) -> dict:
+    """Full live Deployment as a plain dict, minus server-managed fields.
+
+    Used as the rollback target: it must be a complete, valid manifest
+    (template + containers), not the reduced identity the old code
+    stored — rolling back to a manifest with no pod template fails API
+    validation. ``status`` and the metadata the API server owns
+    (resourceVersion, uid, timestamps, managedFields, generation) are
+    stripped so the manifest can be re-applied cleanly.
+    """
+    from kubernetes.client import ApiClient
+
+    raw = ApiClient().sanitize_for_serialization(dep)
+    raw.pop("status", None)
+    meta = raw.get("metadata") or {}
+    for key in (
+        "resourceVersion",
+        "uid",
+        "creationTimestamp",
+        "managedFields",
+        "generation",
+    ):
+        meta.pop(key, None)
+    return raw
+
+
+def _reduced_revision(dep) -> str:
+    """Fallback revision for Deployments this platform did not create."""
+    import hashlib
+    import json
+
+    spec = dep.spec
+    manifest = {
+        "metadata": {"name": dep.metadata.name, "namespace": dep.metadata.namespace},
+        "spec": {"replicas": spec.replicas or 0},
+    }
+    return hashlib.sha256(json.dumps(manifest, sort_keys=True).encode()).hexdigest()[:12]
 
 
 def _strip_unknown(manifest: dict) -> dict:

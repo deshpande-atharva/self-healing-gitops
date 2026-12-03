@@ -88,7 +88,10 @@ class Reconciler:
             for obj in others:
                 ns = (obj.get("metadata") or {}).get("namespace", self.settings.namespace)
                 self.client.apply_object(ns, obj)
-            for desired in deployments:
+            # Stable deployments first: a canary manifest is evaluated
+            # against the stable deployment, which must exist first
+            # (file order alone does not guarantee that).
+            for desired in sorted(deployments, key=lambda d: d.is_canary):
                 self._reconcile_deployment(desired)
             self._evaluate_canaries()
             self._check_steady_state_health(deployments)
@@ -102,16 +105,33 @@ class Reconciler:
 
     # -- per-deployment reconcile ------------------------------------
     def _reconcile_deployment(self, desired: DesiredDeployment) -> None:
+        if desired.is_canary:
+            self._reconcile_canary(desired)
+            return
         ns, name = desired.namespace, desired.name
         current = self.client.get_deployment(ns, name)
-        if current is None:
-            if desired.is_canary:
-                # A canary manifest with no stable deployment yet is a
-                # config error — the stable deployment must exist first.
-                self._alert(name, AlertSeverity.WARNING,
-                            f"canary {name} has no stable deployment {desired.stable_name}; skipping")
+        rec = self.state.get_deployment(ns, name)
+        if rec is not None and rec.pinned_revision:
+            if desired.revision != rec.pinned_revision:
+                # Desired state moved on (a new version was pushed);
+                # the rollback no longer needs to hold it back.
+                rec.pinned_revision = ""
+            elif current is None or current.revision == desired.revision:
+                # Nothing to hold: the deployment is gone or already
+                # at the desired revision.
+                rec.pinned_revision = ""
+            else:
+                # Rollback holds: live is the restored revision, and
+                # the desired revision is still the failing one. Do
+                # not re-apply it — that would undo the rollback on
+                # the next tick.
+                rec.image = current.image
+                rec.replicas = current.replicas
+                rec.revision = current.revision
+                rec.desired_replicas = desired.replicas
                 return
-            self.client.apply_deployment(ns, desired.manifest)
+        if current is None:
+            self.client.apply_deployment(ns, desired.manifest, revision=desired.revision)
             self._record_rollout(desired, "", desired.revision, "deploy", RolloutStatus.HEALTHY,
                                  "initial deploy")
             self._upsert_state(desired, current=None)
@@ -121,17 +141,37 @@ class Reconciler:
             self._upsert_state(desired, current=current)
             return
         # Revision changed: new desired state.
-        if desired.is_canary:
-            self.canary.start(ns, desired.stable_name, desired.manifest, desired.replicas)
-            self._record_rollout(desired, current.revision, desired.revision,
-                                 "canary", RolloutStatus.IN_PROGRESS, "canary started")
-        else:
-            self._record_revision_history(desired, current)
-            self.client.apply_deployment(ns, desired.manifest)
-            self._record_rollout(desired, current.revision, desired.revision,
-                                 "deploy", RolloutStatus.IN_PROGRESS, "rollout started")
-            self._upsert_state(desired, current=current)
-            self.state.add_event(name, f"rollout {current.revision} -> {desired.revision}")
+        self._record_revision_history(desired, current)
+        self.client.apply_deployment(ns, desired.manifest, revision=desired.revision)
+        self._record_rollout(desired, current.revision, desired.revision,
+                             "deploy", RolloutStatus.IN_PROGRESS, "rollout started")
+        self._upsert_state(desired, current=current)
+        self.state.add_event(name, f"rollout {current.revision} -> {desired.revision}")
+
+    def _reconcile_canary(self, desired: DesiredDeployment) -> None:
+        """Handle a canary manifest: compare against the STABLE deployment.
+
+        The canary half is never deployed on its own — it is a candidate
+        image for the stable deployment. The old code looked up the
+        canary's own name (``demo-app-canary``), which never exists
+        until a canary starts, so it warned "no stable deployment" on
+        every tick and a canary could never start.
+        """
+        ns, stable_name = desired.namespace, desired.stable_name
+        stable = (
+            self.client.get_deployment(ns, stable_name) if stable_name else None
+        )
+        if stable is None:
+            self._alert(desired.name, AlertSeverity.WARNING,
+                        f"canary {desired.name} has no stable deployment {stable_name}; skipping")
+            return
+        if stable.image == desired.image:
+            return  # canary version already live as stable; nothing to do
+        if f"{ns}/{stable_name}" in self.canary.active:
+            return  # canary already in flight; the engine owns it
+        self.canary.start(ns, stable_name, desired.manifest, stable.replicas)
+        self._record_rollout(desired, stable.revision, desired.revision,
+                             "canary", RolloutStatus.IN_PROGRESS, "canary started")
 
     def _record_revision_history(self, desired: DesiredDeployment, current) -> None:
         rec = self.state.get_deployment(desired.namespace, desired.name)
@@ -192,9 +232,13 @@ class Reconciler:
                         f"rollback requested for {name} but no previous revision exists: {reason}")
             return False
         manifest = previous["manifest"]
-        self.client.apply_deployment(namespace, manifest)
+        self.client.apply_deployment(namespace, manifest, revision=previous["revision"])
         if rec is not None:
             rec.history = rec.history[:-1]
+            # Pin the FAILING desired revision (rec.revision is still
+            # the desired one here): while the desired state asks for
+            # it, the reconciler must not re-apply it.
+            rec.pinned_revision = rec.revision
             rec.revision = previous["revision"]
             rec.image = previous.get("image") or rec.image
         rollout = self._record_rollout(

@@ -44,6 +44,13 @@ class DeploymentRecord:
     # Revision history, newest last. Rollback restores the last healthy
     # entry (the one before the current revision).
     history: list[dict] = field(default_factory=list)
+    # Desired revision a rollback is holding back (the failing version).
+    # While the desired revision equals this, the reconciler does not
+    # re-apply it — without the hold, the next tick would "fix" the
+    # rollback by re-applying the failing revision. Cleared when the
+    # desired revision changes (a new version is pushed) or the live
+    # deployment already matches it.
+    pinned_revision: str = ""
 
 
 @dataclass

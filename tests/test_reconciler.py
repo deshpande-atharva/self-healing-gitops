@@ -128,3 +128,138 @@ def test_reconcile_runs_counter_increments_per_tick(tmp_path):
     assert reconcile_runs._value.get() == before + 1
     rec.reconcile_once()
     assert reconcile_runs._value.get() == before + 2
+
+
+def _canary_manifest(name, image, stable_name, replicas=0):
+    return {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+            "name": name,
+            "namespace": "demo",
+            "labels": {"app": "demo-app", "gitops/canary": "true"},
+            "annotations": {"gitops/stable-deployment": stable_name},
+        },
+        "spec": {
+            "replicas": replicas,
+            "template": {"spec": {"containers": [{"image": image}]}},
+        },
+    }
+
+
+def test_rollback_pin_holds_on_next_tick(tmp_path):
+    """After a rollback, the reconciler must not re-apply the failing
+    desired revision on the next tick (that would undo the rollback)."""
+    rec, client, state_dir = _setup(tmp_path)
+    _write(state_dir, _manifest("demo-app", "img:v1"))
+    rec.reconcile_once()
+    _write(state_dir, _manifest("demo-app", "img:v2"))
+    rec.reconcile_once()
+    client.set_pod_health("demo", "demo-app", False)
+    rec.reconcile_once()  # failure 1
+    rec.reconcile_once()  # failure 2 -> rollback to v1
+    assert client.get_deployment("demo", "demo-app").image == "img:v1"
+    rollouts_before = len(rec.state.rollouts)
+    rec.reconcile_once()  # pin must hold: no re-apply of v2
+    assert client.get_deployment("demo", "demo-app").image == "img:v1"
+    assert len(rec.state.rollouts) == rollouts_before
+
+
+def test_rollback_pin_clears_on_new_desired_revision(tmp_path):
+    rec, client, state_dir = _setup(tmp_path)
+    _write(state_dir, _manifest("demo-app", "img:v1"))
+    rec.reconcile_once()
+    _write(state_dir, _manifest("demo-app", "img:v2"))
+    rec.reconcile_once()
+    client.set_pod_health("demo", "demo-app", False)
+    rec.reconcile_once()
+    rec.reconcile_once()  # rollback to v1, pinned
+    assert client.get_deployment("demo", "demo-app").image == "img:v1"
+    _write(state_dir, _manifest("demo-app", "img:v3"))
+    rec.reconcile_once()  # new desired revision clears the pin
+    assert client.get_deployment("demo", "demo-app").image == "img:v3"
+    assert rec.state.get_deployment("demo", "demo-app").pinned_revision == ""
+
+
+def test_canary_starts_when_images_differ(tmp_path):
+    rec, client, state_dir = _setup(tmp_path)
+    _write(state_dir, _manifest("demo-app", "img:v1", replicas=4))
+    _write(state_dir, _canary_manifest("demo-app-canary", "img:v2", "demo-app"))
+    rec.reconcile_once()
+    assert f"demo/demo-app" in rec.canary.active
+    canary = client.get_deployment("demo", "demo-app-canary")
+    # Started at 25% (1 replica) and advanced to 50% (2) in the same
+    # tick: _evaluate_canaries runs right after the reconcile, and the
+    # test's step interval is 0.
+    assert canary is not None and canary.replicas == 2
+    assert not any("no stable deployment" in a.message for a in rec.state.alerts)
+
+
+def test_canary_skipped_when_images_match(tmp_path):
+    rec, client, state_dir = _setup(tmp_path)
+    _write(state_dir, _manifest("demo-app", "img:v1", replicas=4))
+    _write(state_dir, _canary_manifest("demo-app-canary", "img:v1", "demo-app"))
+    rec.reconcile_once()
+    assert not rec.canary.active
+    assert client.get_deployment("demo", "demo-app-canary") is None
+    assert not any("no stable deployment" in a.message for a in rec.state.alerts)
+
+
+def test_canary_warns_when_stable_missing(tmp_path):
+    rec, client, state_dir = _setup(tmp_path)
+    _write(state_dir, _canary_manifest("demo-app-canary", "img:v2", "demo-app"))
+    rec.reconcile_once()
+    assert any("no stable deployment" in a.message for a in rec.state.alerts)
+
+
+def test_promote_records_previous_revision_in_history(tmp_path):
+    rec, client, state_dir = _setup(tmp_path)
+    _write(state_dir, _manifest("demo-app", "img:v1", replicas=4))
+    _write(state_dir, _canary_manifest("demo-app-canary", "img:v2", "demo-app"))
+    for _ in range(5):
+        rec.reconcile_once()
+    stable = client.get_deployment("demo", "demo-app")
+    assert stable.image == "img:v2"  # promoted
+    stored = rec.state.get_deployment("demo", "demo-app")
+    assert len(stored.history) >= 1
+    assert stored.history[-1]["image"] == "img:v1"
+
+
+def test_to_info_reads_revision_annotation_and_full_manifest():
+    from kubernetes.client import (
+        V1Container,
+        V1Deployment,
+        V1DeploymentSpec,
+        V1DeploymentStatus,
+        V1LabelSelector,
+        V1ObjectMeta,
+        V1PodSpec,
+        V1PodTemplateSpec,
+    )
+
+    from gitops.k8s_client import RealClusterClient
+
+    dep = V1Deployment(
+        metadata=V1ObjectMeta(
+            name="demo-app",
+            namespace="demo",
+            annotations={"gitops/revision": "abc123def456"},
+        ),
+        spec=V1DeploymentSpec(
+            replicas=4,
+            selector=V1LabelSelector(match_labels={"app": "demo-app"}),
+            template=V1PodTemplateSpec(
+                metadata=V1ObjectMeta(labels={"app": "demo-app"}),
+                spec=V1PodSpec(containers=[V1Container(name="demo-app", image="img:v1")]),
+            ),
+        ),
+        status=V1DeploymentStatus(ready_replicas=4, available_replicas=4),
+    )
+    info = RealClusterClient._to_info(dep)
+    assert info.revision == "abc123def456"
+    assert info.image == "img:v1"
+    # Rollback target must be a complete manifest, not the reduced
+    # identity (no pod template) the old code stored.
+    assert info.manifest["spec"]["template"]["spec"]["containers"][0]["image"] == "img:v1"
+    assert "status" not in info.manifest
+    assert "resourceVersion" not in info.manifest["metadata"]

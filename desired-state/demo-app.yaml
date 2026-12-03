@@ -1,0 +1,110 @@
+# Desired state for the demo namespace.
+#
+# The reconciler reads every *.yaml under this directory (recursively).
+# demo-app is the stable Deployment; demo-app-canary is its canary half
+# (label gitops/canary: "true", annotation gitops/stable-deployment).
+# Both carry the app=demo-app label so the demo-app Service sends
+# traffic to both, split by replica count.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-app
+  namespace: demo
+  labels:
+    app: demo-app
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: demo-app
+  template:
+    metadata:
+      labels:
+        app: demo-app
+        version: stable
+    spec:
+      containers:
+        - name: demo-app
+          image: ghcr.io/deshpande-atharva/gitops-demo-app:v1
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-app-canary
+  namespace: demo
+  labels:
+    app: demo-app
+    gitops/canary: "true"
+  annotations:
+    gitops/stable-deployment: demo-app
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: demo-app
+  template:
+    metadata:
+      labels:
+        app: demo-app
+        version: canary
+    spec:
+      containers:
+        - name: demo-app
+          image: ghcr.io/deshpande-atharva/gitops-demo-app:v2
+          ports:
+            - containerPort: 8000
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 250m
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-app
+  namespace: demo
+  labels:
+    app: demo-app
+spec:
+  selector:
+    app: demo-app
+  ports:
+    - port: 80
+      targetPort: 8000
+  type: ClusterIP

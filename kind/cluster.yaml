@@ -1,0 +1,12 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: gitops-demo
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      # Control-plane Service NodePort (30080) -> host 8080.
+      - containerPort: 30080
+        hostPort: 8080
+        protocol: TCP
+  - role: worker
+  - role: worker

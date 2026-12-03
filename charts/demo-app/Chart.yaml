@@ -1,0 +1,6 @@
+apiVersion: v2
+name: demo-app
+description: Demo app deployed and healed by the GitOps platform (stable + canary Deployments)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

@@ -1,0 +1,294 @@
+"""Kubernetes client abstraction.
+
+``ClusterClient`` is the interface the reconciler and canary engine use.
+Two implementations ship:
+
+* :class:`FakeClusterClient` — in-memory, used by the unit tests and by
+  the control plane's dry-run mode (no cluster needed).
+* :class:`RealClusterClient` — thin wrapper over the official
+  ``kubernetes`` Python client (AppsV1 + CoreV1 APIs).
+
+The fake client models the parts of Deployment behaviour the
+reconciler depends on: apply (create-or-replace), scale, pod
+readiness, and revision history via annotations.
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass, field
+
+
+@dataclass
+class PodInfo:
+    name: str
+    deployment: str
+    namespace: str
+    ready: bool
+    phase: str = "Running"
+    # Container-level readiness/liveness probe results, as reported by
+    # the kubelet. In the fake client these are set directly by tests.
+    probes_ok: bool = True
+
+
+@dataclass
+class DeploymentInfo:
+    name: str
+    namespace: str
+    image: str
+    replicas: int
+    ready_replicas: int
+    available_replicas: int
+    revision: str
+    manifest: dict = field(default_factory=dict)
+
+
+class ClusterClient:
+    """Interface the reconciler programs against."""
+
+    def apply_deployment(self, namespace: str, manifest: dict) -> DeploymentInfo:
+        raise NotImplementedError
+
+    def apply_object(self, namespace: str, manifest: dict) -> None:
+        raise NotImplementedError
+
+    def get_deployment(self, namespace: str, name: str) -> DeploymentInfo | None:
+        raise NotImplementedError
+
+    def list_deployments(self, namespace: str) -> list[DeploymentInfo]:
+        raise NotImplementedError
+
+    def scale_deployment(self, namespace: str, name: str, replicas: int) -> DeploymentInfo:
+        raise NotImplementedError
+
+    def delete_deployment(self, namespace: str, name: str) -> None:
+        raise NotImplementedError
+
+    def list_pods(self, namespace: str, deployment: str) -> list[PodInfo]:
+        raise NotImplementedError
+
+
+class FakeClusterClient(ClusterClient):
+    """In-memory cluster for tests and dry-run mode.
+
+    Pods are derived from the Deployment spec: ``replicas`` pods exist,
+    each ready unless ``set_pod_health`` says otherwise. Scaling updates
+    the pod set immediately. Revision history is kept per deployment so
+    rollback can restore a previous manifest.
+    """
+
+    def __init__(self) -> None:
+        self.deployments: dict[str, DeploymentInfo] = {}
+        self.history: dict[str, list[dict]] = {}
+        self._pod_health: dict[str, bool] = {}  # pod name -> probes_ok
+
+    def _key(self, namespace: str, name: str) -> str:
+        return f"{namespace}/{name}"
+
+    def apply_deployment(self, namespace: str, manifest: dict) -> DeploymentInfo:
+        import hashlib
+        import json
+
+        meta = manifest["metadata"]
+        name = meta["name"]
+        spec = manifest["spec"]
+        containers = spec["template"]["spec"]["containers"]
+        image = containers[0]["image"]
+        replicas = int(spec.get("replicas", 1))
+        revision = hashlib.sha256(
+            json.dumps(manifest, sort_keys=True).encode()
+        ).hexdigest()[:12]
+        key = self._key(namespace, name)
+        existing = self.deployments.get(key)
+        if existing is not None and existing.revision != revision:
+            self.history.setdefault(key, []).append(existing.manifest)
+        info = DeploymentInfo(
+            name=name,
+            namespace=namespace,
+            image=image,
+            replicas=replicas,
+            ready_replicas=replicas,
+            available_replicas=replicas,
+            revision=revision,
+            manifest=copy.deepcopy(manifest),
+        )
+        self.deployments[key] = info
+        return info
+
+    def apply_object(self, namespace: str, manifest: dict) -> None:
+        # Non-Deployment kinds are accepted and recorded but not modelled.
+        return None
+
+    def get_deployment(self, namespace: str, name: str) -> DeploymentInfo | None:
+        return self.deployments.get(self._key(namespace, name))
+
+    def list_deployments(self, namespace: str) -> list[DeploymentInfo]:
+        return [d for d in self.deployments.values() if d.namespace == namespace]
+
+    def scale_deployment(self, namespace: str, name: str, replicas: int) -> DeploymentInfo:
+        info = self.deployments[self._key(namespace, name)]
+        info.replicas = replicas
+        info.ready_replicas = replicas
+        info.available_replicas = replicas
+        info.manifest["spec"]["replicas"] = replicas
+        return info
+
+    def delete_deployment(self, namespace: str, name: str) -> None:
+        self.deployments.pop(self._key(namespace, name), None)
+
+    def list_pods(self, namespace: str, deployment: str) -> list[PodInfo]:
+        info = self.get_deployment(namespace, deployment)
+        if info is None:
+            return []
+        pods = []
+        for i in range(info.replicas):
+            pod_name = f"{deployment}-{info.revision}-{i}"
+            probes_ok = self._pod_health.get(pod_name, True)
+            pods.append(
+                PodInfo(
+                    name=pod_name,
+                    deployment=deployment,
+                    namespace=namespace,
+                    ready=probes_ok,
+                    probes_ok=probes_ok,
+                )
+            )
+        return pods
+
+    def set_pod_health(self, namespace: str, deployment: str, healthy: bool) -> None:
+        """Test/dry-run helper: make all pods of a deployment (un)healthy."""
+        info = self.get_deployment(namespace, deployment)
+        if info is None:
+            return
+        for i in range(info.replicas):
+            self._pod_health[f"{deployment}-{info.revision}-{i}"] = healthy
+
+    def previous_manifest(self, namespace: str, name: str) -> dict | None:
+        """Most recent superseded manifest, or None."""
+        hist = self.history.get(self._key(namespace, name))
+        return copy.deepcopy(hist[-1]) if hist else None
+
+
+class RealClusterClient(ClusterClient):
+    """Wrapper over the official kubernetes Python client."""
+
+    def __init__(self, kubeconfig: str = "") -> None:
+        from kubernetes import client, config
+
+        try:
+            if kubeconfig:
+                config.load_kube_config(config_file=kubeconfig)
+            else:
+                config.load_kube_config()
+        except Exception:
+            # Inside a cluster (the platform runs as a Pod), fall back
+            # to in-cluster service-account credentials.
+            config.load_incluster_config()
+        self.apps = client.AppsV1Api()
+        self.core = client.CoreV1Api()
+
+    def apply_deployment(self, namespace: str, manifest: dict) -> DeploymentInfo:
+        from kubernetes import client as k8s_client
+        from kubernetes.client.rest import ApiException
+
+        name = manifest["metadata"]["name"]
+        body = k8s_client.V1Deployment(**_strip_unknown(manifest))
+        try:
+            resp = self.apps.create_namespaced_deployment(namespace, body)
+        except ApiException as exc:
+            if exc.status != 409:
+                raise
+            resp = self.apps.replace_namespaced_deployment(name, namespace, body)
+        return self._to_info(resp)
+
+    def apply_object(self, namespace: str, manifest: dict) -> None:
+        kind = manifest.get("kind")
+        if kind == "Service":
+            from kubernetes import client as k8s_client
+            from kubernetes.client.rest import ApiException
+
+            name = manifest["metadata"]["name"]
+            body = k8s_client.V1Service(**_strip_unknown(manifest))
+            try:
+                self.core.create_namespaced_service(namespace, body)
+            except ApiException as exc:
+                if exc.status != 409:
+                    raise
+                self.core.replace_namespaced_service(name, namespace, body)
+        # Other kinds are intentionally not managed in v0.1.
+
+    def get_deployment(self, namespace: str, name: str) -> DeploymentInfo | None:
+        from kubernetes.client.rest import ApiException
+
+        try:
+            resp = self.apps.read_namespaced_deployment(name, namespace)
+        except ApiException as exc:
+            if exc.status == 404:
+                return None
+            raise
+        return self._to_info(resp)
+
+    def list_deployments(self, namespace: str) -> list[DeploymentInfo]:
+        resp = self.apps.list_namespaced_deployment(namespace)
+        return [self._to_info(d) for d in resp.items]
+
+    def scale_deployment(self, namespace: str, name: str, replicas: int) -> DeploymentInfo:
+        body = {"spec": {"replicas": replicas}}
+        resp = self.apps.patch_namespaced_deployment_scale(name, namespace, body)
+        return self._to_info(resp)
+
+    def delete_deployment(self, namespace: str, name: str) -> None:
+        self.apps.delete_namespaced_deployment(name, namespace)
+
+    def list_pods(self, namespace: str, deployment: str) -> list[PodInfo]:
+        resp = self.core.list_namespaced_pod(
+            namespace, label_selector=f"app={deployment}"
+        )
+        pods = []
+        for pod in resp.items:
+            ready = all(
+                (c.ready for c in (pod.status.container_statuses or []))
+            ) and pod.status.phase == "Running"
+            pods.append(
+                PodInfo(
+                    name=pod.metadata.name,
+                    deployment=deployment,
+                    namespace=namespace,
+                    ready=ready,
+                    phase=pod.status.phase or "Unknown",
+                    probes_ok=ready,
+                )
+            )
+        return pods
+
+    @staticmethod
+    def _to_info(dep) -> DeploymentInfo:
+        import hashlib
+        import json
+
+        spec = dep.spec
+        containers = spec.template.spec.containers
+        image = containers[0].image if containers else ""
+        manifest = {
+            "metadata": {"name": dep.metadata.name, "namespace": dep.metadata.namespace},
+            "spec": {"replicas": spec.replicas or 0},
+        }
+        revision = hashlib.sha256(
+            json.dumps(manifest, sort_keys=True).encode()
+        ).hexdigest()[:12]
+        return DeploymentInfo(
+            name=dep.metadata.name,
+            namespace=dep.metadata.namespace,
+            image=image,
+            replicas=spec.replicas or 0,
+            ready_replicas=dep.status.ready_replicas or 0,
+            available_replicas=dep.status.available_replicas or 0,
+            revision=revision,
+            manifest=manifest,
+        )
+
+
+def _strip_unknown(manifest: dict) -> dict:
+    """Drop keys the generated client models do not accept at top level."""
+    keep = {"apiVersion", "kind", "metadata", "spec"}
+    return {k: v for k, v in manifest.items() if k in keep}

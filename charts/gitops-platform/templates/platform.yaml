@@ -1,0 +1,104 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "gitops-platform.fullname" . }}
+  namespace: {{ .Values.namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "gitops-platform.fullname" . }}
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments", "deployments/scale"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods", "services"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "gitops-platform.fullname" . }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "gitops-platform.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "gitops-platform.fullname" . }}
+    namespace: {{ .Values.namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "gitops-platform.fullname" . }}-config
+  namespace: {{ .Values.namespace }}
+data:
+  GITOPS_DESIRED_STATE_DIR: {{ .Values.config.desiredStateDir | quote }}
+  GITOPS_GIT_URL: {{ .Values.config.gitUrl | quote }}
+  GITOPS_GIT_BRANCH: {{ .Values.config.gitBranch | quote }}
+  GITOPS_RECONCILE_INTERVAL_SECONDS: {{ .Values.config.reconcileIntervalSeconds | quote }}
+  GITOPS_MAX_ERROR_RATE: {{ .Values.config.maxErrorRate | quote }}
+  GITOPS_MAX_CONSECUTIVE_FAILURES: {{ .Values.config.maxConsecutiveFailures | quote }}
+  GITOPS_CANARY_STEP_INTERVAL_SECONDS: {{ .Values.config.canaryStepIntervalSeconds | quote }}
+  GITOPS_PROMETHEUS_URL: {{ .Values.config.prometheusUrl | quote }}
+  GITOPS_ALERT_WEBHOOK_URL: {{ .Values.config.alertWebhookUrl | quote }}
+  GITOPS_NAMESPACE: "demo"
+  GITOPS_DRY_RUN: "0"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "gitops-platform.fullname" . }}
+  namespace: {{ .Values.namespace }}
+  labels:
+    app: gitops-platform
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: gitops-platform
+  template:
+    metadata:
+      labels:
+        app: gitops-platform
+    spec:
+      serviceAccountName: {{ include "gitops-platform.fullname" . }}
+      containers:
+        - name: control-plane
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: {{ include "gitops-platform.fullname" . }}-config
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "gitops-platform.fullname" . }}
+  namespace: {{ .Values.namespace }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    app: gitops-platform
+  ports:
+    - port: {{ .Values.service.port }}
+      targetPort: 8080
+      nodePort: {{ .Values.service.nodePort }}

@@ -1,0 +1,179 @@
+# Runbook — in-cluster verification on your machine
+
+Run these on **your own machine** (macOS/Windows with Docker Desktop
+29.10.1). The build VM has no Docker daemon, so none of this was run
+there — this runbook is the verification step. Every command below was
+written against the files in this repo; expected outputs are noted
+where they matter.
+
+## 0. Prerequisites
+
+- Docker Desktop running (`docker info` works)
+- `kind` installed (`brew install kind` on macOS, or download the
+  release binary)
+- `helm` installed (`brew install helm`, or the GitHub release tarball)
+- `kubectl` installed
+
+## 1. Create the kind cluster
+
+```bash
+kind create cluster --config kind/cluster.yaml
+kubectl cluster-info --context kind-gitops-demo
+kubectl get nodes
+```
+
+Expected: 1 control-plane + 2 worker nodes, all `Ready`. The cluster
+maps host port 8080 to the control-plane Service NodePort (30080);
+Grafana and Prometheus are reached by `kubectl port-forward` (steps 3, 6).
+
+## 2. Build and load the images
+
+```bash
+docker build -t gitops-platform:0.1.0 .
+docker build -t gitops-demo-app:v1 demo-app/
+docker build -t gitops-demo-app:v2 demo-app/
+kind load docker-image gitops-platform:0.1.0 --name gitops-demo
+kind load docker-image gitops-demo-app:v1 --name gitops-demo
+kind load docker-image gitops-demo-app:v2 --name gitops-demo
+```
+
+Note: `v1` and `v2` are the same image here (the demo app has one
+build); the canary difference is the image tag the reconciler promotes
+between. To make the canary visibly different, edit
+`demo-app/app.py` (e.g. bump the version string) before the `v2` build.
+
+## 3. Install Prometheus + Grafana
+
+```bash
+helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
+helm repo update
+helm install prometheus prometheus-community/kube-prometheus-stack \
+  --namespace monitoring --create-namespace \
+  -f monitoring/prometheus-values.yaml
+kubectl -n monitoring get pods -w   # wait until all Running
+```
+
+Create the dashboard ConfigMap and confirm Grafana picks it up:
+
+```bash
+kubectl -n monitoring create configmap gitops-dashboard \
+  --from-file=monitoring/grafana-dashboard.json \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+## 4. Deploy the platform
+
+```bash
+helm install gitops-platform charts/gitops-platform \
+  --namespace gitops --create-namespace
+kubectl -n gitops get pods -w   # wait for Running
+curl -s localhost:8080/health
+```
+
+Expected: `{"status":"ok","dry_run":false}`. Open the status page at
+<http://localhost:8080/>.
+
+## 5. Deploy the demo app
+
+The platform's reconciler reads `desired-state/` (baked into the
+platform image) on its first tick, so the demo app deploys itself
+within ~30s. Confirm:
+
+```bash
+kubectl -n demo get deployments
+kubectl -n demo get pods
+curl -s localhost:8080/api/deployments
+```
+
+Expected: `demo-app` 4/4 Ready, `demo-app-canary` 0 replicas.
+
+## 6. Generate traffic and watch the dashboard
+
+```bash
+kubectl -n demo port-forward svc/demo-app 8001:80 &
+for i in $(seq 1 50); do curl -s http://localhost:8001/work > /dev/null; done
+```
+
+Open Grafana (port-forward; user `admin`, password `gitops-demo`):
+
+```bash
+kubectl -n monitoring port-forward svc/prometheus-grafana 3000:80 &
+```
+
+Then open <http://localhost:3000/>, Dashboards →
+"GitOps Platform — Deploy Status, Rollouts & Alerts". You should see
+4 ready replicas and a ~0% error rate. Prometheus is at
+<http://localhost:9090/> via
+`kubectl -n monitoring port-forward svc/prometheus-kube-prometheus-prometheus 9090:9090`.
+
+## 7. Demonstrate the auto-rollback
+
+Inject failure into the live deployment:
+
+```bash
+curl -s -X POST http://localhost:8001/fail-on
+for i in $(seq 1 100); do curl -s http://localhost:8001/work > /dev/null; done
+```
+
+Then watch the platform react (two consecutive failed health checks,
+30s apart by default):
+
+```bash
+curl -s localhost:8080/api/alerts
+curl -s localhost:8080/api/rollouts
+kubectl -n demo get deployments
+```
+
+Expected: a CRITICAL alert ("rolled back demo-app…"), a `rollback`
+rollout record, and the deployment back on its previous revision.
+Clear the failure afterwards:
+
+```bash
+curl -s -X POST http://localhost:8001/fail-off
+```
+
+## 8. Demonstrate a canary
+
+Push a new canary image tag into desired state. Edit
+`desired-state/demo-app.yaml` (change the canary image to
+`gitops-demo-app:v2`), commit it to your manifests repo (or, for the
+local-dir mode, rebuild the platform image with the updated
+`desired-state/` and `helm upgrade`). Then:
+
+```bash
+curl -s -X POST localhost:8080/api/deploy -H 'Content-Type: application/json' -d '{}'
+kubectl -n demo get deployments -w
+```
+
+Expected: canary scales 1 → 2 → 4 replicas while stable shrinks,
+then promotes (stable takes the `v2` image, canary scales to 0). To
+see a canary rollback instead, run `POST /fail-on` against a canary
+pod while the canary is in flight — the error rate crosses 5% and the
+canary scales to 0 with stable untouched.
+
+## 9. Manual rollback via the API
+
+```bash
+curl -s -X POST localhost:8080/api/rollback \
+  -H 'Content-Type: application/json' \
+  -d '{"namespace":"demo","name":"demo-app","reason":"manual rollback test"}'
+```
+
+## 10. Tear down
+
+```bash
+kind delete cluster --name gitops-demo
+```
+
+## Troubleshooting
+
+- **Control plane reports `dry_run: true` in-cluster**: the chart sets
+  `GITOPS_DRY_RUN: "0"` via ConfigMap; check `kubectl -n gitops get
+  configmap` and the pod logs.
+- **Reconciler can't reach the API server**: check the ServiceAccount
+  and ClusterRoleBinding (`kubectl -n gitops get sa,clusterrolebinding`).
+- **No metrics in Grafana**: confirm the Prometheus scrape targets are
+  up at <http://localhost:9090/targets> (port-forward the Prometheus
+  service first: `kubectl -n monitoring port-forward svc/prometheus-kube-prometheus-prometheus 9090:9090`).
+- **Error rate stays "no data"**: the `/metrics` fallback needs real
+  request traffic in the window — run the traffic loop in step 6.

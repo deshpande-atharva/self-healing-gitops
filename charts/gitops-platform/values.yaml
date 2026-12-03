@@ -1,0 +1,36 @@
+# Default values for gitops-platform.
+replicaCount: 1
+
+image:
+  repository: ghcr.io/deshpande-atharva/self-healing-gitops
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+namespace: gitops
+
+# Control plane HTTP port (Service type NodePort for kind access).
+service:
+  type: NodePort
+  port: 8080
+  nodePort: 30080
+
+config:
+  # Desired state: local dir baked into the image, or a remote Git URL.
+  # Set gitUrl to point the reconciler at a remote manifests repo.
+  desiredStateDir: "/app/desired-state"
+  gitUrl: ""
+  gitBranch: "main"
+  reconcileIntervalSeconds: 30
+  maxErrorRate: 0.05
+  maxConsecutiveFailures: 2
+  canaryStepIntervalSeconds: 60
+  prometheusUrl: "http://prometheus-server.monitoring.svc.cluster.local"
+  alertWebhookUrl: ""
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi

@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest httpx
+      - name: Run unit tests
+        run: PYTHONPATH=src:demo-app pytest -q
+      - name: Validate YAML manifests
+        run: |
+          python -c "
+          import glob, yaml
+          for f in glob.glob('**/*.yaml', recursive=True) + glob.glob('**/*.yml', recursive=True):
+              if '.venv' in f or 'charts' in f:
+                  continue
+              list(yaml.safe_load_all(open(f)))
+          print('YAML OK')
+          "

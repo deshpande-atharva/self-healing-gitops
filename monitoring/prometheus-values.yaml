@@ -1,0 +1,32 @@
+# Prometheus + Grafana install values for the kind cluster (kube-prometheus-stack).
+# Install with the commands in docs/runbook.md. This file only enables
+# the pieces the platform needs: Prometheus scraping the demo app and
+# the control plane, and Grafana with the dashboard provisioned.
+#
+# The dashboard itself lives in monitoring/grafana-dashboard.json and
+# is also importable by hand in the Grafana UI (Dashboards -> Import).
+
+grafana:
+  enabled: true
+  adminPassword: "gitops-demo"
+  # Provision the platform dashboard from the ConfigMap created in the runbook.
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+
+prometheus:
+  prometheusSpec:
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    # Scrape the demo app and control-plane /metrics endpoints.
+    additionalScrapeConfigs:
+      - job_name: demo-app
+        static_configs:
+          - targets: ["demo-app.demo.svc.cluster.local:80"]
+            labels:
+              deployment: demo-app
+      - job_name: gitops-control-plane
+        static_configs:
+          - targets: ["gitops-platform-gitops-platform.gitops.svc.cluster.local:8080"]

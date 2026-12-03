@@ -108,3 +108,23 @@ def test_reconcile_survives_missing_desired_state_dir(tmp_path):
     rec = Reconciler(settings, FakeClusterClient(), State())
     rec.reconcile_once()  # must not raise
     assert rec.state.last_error is not None
+
+
+def test_reconcile_ensures_target_namespace(tmp_path):
+    rec, client, state_dir = _setup(tmp_path)
+    _write(state_dir, _manifest("demo-app", "img:v1"))
+    rec.reconcile_once()
+    assert "demo" in client.namespaces
+    assert client.get_deployment("demo", "demo-app") is not None
+
+
+def test_reconcile_runs_counter_increments_per_tick(tmp_path):
+    from gitops.metrics import reconcile_runs
+
+    rec, client, state_dir = _setup(tmp_path)
+    _write(state_dir, _manifest("demo-app", "img:v1"))
+    before = reconcile_runs._value.get()
+    rec.reconcile_once()
+    assert reconcile_runs._value.get() == before + 1
+    rec.reconcile_once()
+    assert reconcile_runs._value.get() == before + 2

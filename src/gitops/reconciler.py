@@ -36,6 +36,7 @@ from .git_source import GitSource
 from .health import HealthChecker
 from .k8s_client import ClusterClient, FakeClusterClient, RealClusterClient
 from .manifest import DesiredDeployment, load_desired_state
+from .metrics import reconcile_runs
 from .notifier import WebhookNotifier
 from .state import AlertSeverity, RolloutRecord, RolloutStatus, State, DeploymentRecord
 
@@ -73,6 +74,17 @@ class Reconciler:
         try:
             desired_dir = self.git.desired_state_dir()
             deployments, others = load_desired_state(desired_dir)
+            # Kubernetes will not create namespaced resources in a
+            # namespace that does not exist yet, so make sure every
+            # target namespace exists before applying anything.
+            namespaces = {self.settings.namespace}
+            namespaces.update(d.namespace for d in deployments)
+            namespaces.update(
+                (obj.get("metadata") or {}).get("namespace", self.settings.namespace)
+                for obj in others
+            )
+            for ns in sorted(namespaces):
+                self.client.ensure_namespace(ns)
             for obj in others:
                 ns = (obj.get("metadata") or {}).get("namespace", self.settings.namespace)
                 self.client.apply_object(ns, obj)
@@ -81,9 +93,11 @@ class Reconciler:
             self._evaluate_canaries()
             self._check_steady_state_health(deployments)
             self.state.note_reconcile()
+            reconcile_runs.inc()
         except Exception as exc:  # never let one tick kill the loop
             logger.exception("reconcile tick failed")
             self.state.note_reconcile(error=str(exc))
+            reconcile_runs.inc()
             self._alert("", AlertSeverity.WARNING, f"reconcile failed: {exc}")
 
     # -- per-deployment reconcile ------------------------------------

@@ -29,7 +29,7 @@ Grafana and Prometheus are reached by `kubectl port-forward` (steps 3, 6).
 ## 2. Build and load the images
 
 ```bash
-docker build -t gitops-platform:0.1.1 .
+docker build -t gitops-platform:0.1.2 .
 docker build -t gitops-demo-app:v1 demo-app/
 docker build -t gitops-demo-app:v2 demo-app/
 ```
@@ -41,10 +41,10 @@ into kind (`pullPolicy` is `IfNotPresent`, so kind uses the loaded
 copies and never tries to download them):
 
 ```bash
-docker tag gitops-platform:0.1.1 ghcr.io/deshpande-atharva/self-healing-gitops:0.1.1
+docker tag gitops-platform:0.1.2 ghcr.io/deshpande-atharva/self-healing-gitops:0.1.2
 docker tag gitops-demo-app:v1 ghcr.io/deshpande-atharva/gitops-demo-app:v1
 docker tag gitops-demo-app:v2 ghcr.io/deshpande-atharva/gitops-demo-app:v2
-kind load docker-image ghcr.io/deshpande-atharva/self-healing-gitops:0.1.1 --name gitops-demo
+kind load docker-image ghcr.io/deshpande-atharva/self-healing-gitops:0.1.2 --name gitops-demo
 kind load docker-image ghcr.io/deshpande-atharva/gitops-demo-app:v1 --name gitops-demo
 kind load docker-image ghcr.io/deshpande-atharva/gitops-demo-app:v2 --name gitops-demo
 ```
@@ -204,3 +204,10 @@ kind delete cluster --name gitops-demo
   passing the camelCase `apiVersion` key to the generated client
   models, which only accept `api_version`. Pull the latest image and
   rebuild/reload if you see this on an older tag.
+- **Reconcile ticks fail with `namespaces "demo" not found`**: fixed
+  in image 0.1.2 — the reconciler now creates each target namespace
+  itself before applying manifests. On 0.1.1 or older, create it
+  manually once: `kubectl create namespace demo`.
+- **Grafana "Reconcile runs" panel stays at 0 / "No data"**: fixed in
+  image 0.1.2 — the counter is now incremented on every reconcile
+  tick (background and manual), not only on manual `POST /api/deploy`.

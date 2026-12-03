@@ -20,19 +20,13 @@ import time
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, PlainTextResponse, Response
-from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, Counter, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, REGISTRY, generate_latest
 from pydantic import BaseModel
 
 from .config import Settings
+from .metrics import api_requests
 from .reconciler import Reconciler, build_reconciler
 from .state import State
-
-reconcile_runs = Counter(
-    "gitops_reconcile_runs_total", "Reconcile ticks run by this control plane"
-)
-api_requests = Counter(
-    "gitops_api_requests_total", "Control-plane API requests", ["method", "endpoint"]
-)
 
 
 class RollbackRequest(BaseModel):
@@ -56,7 +50,7 @@ def create_app(settings: Settings | None = None, reconciler: Reconciler | None =
     app = FastAPI(
         title="Self-Healing GitOps Control Plane",
         description="Deploy status, rollouts, alerts, and deploy/rollback commands.",
-        version="0.1.0",
+        version="0.1.2",
     )
     app.state.settings = settings
     app.state.reconciler = reconciler
@@ -107,7 +101,8 @@ def create_app(settings: Settings | None = None, reconciler: Reconciler | None =
     @app.post("/api/deploy")
     def trigger_deploy(_req: DeployRequest):
         api_requests.labels(method="POST", endpoint="/api/deploy").inc()
-        reconcile_runs.inc()
+        # reconcile_once() increments the reconcile_runs counter itself,
+        # so manual triggers and background ticks count exactly once.
         reconciler.reconcile_once()
         return {
             "status": "reconciled",

@@ -46,6 +46,14 @@ class DeploymentInfo:
 class ClusterClient:
     """Interface the reconciler programs against."""
 
+    def ensure_namespace(self, namespace: str) -> None:
+        """Create the namespace if it does not exist yet (no-op if it does).
+
+        Namespaced resources cannot be created in a missing namespace,
+        so the reconciler calls this before applying any manifests.
+        """
+        raise NotImplementedError
+
     def apply_deployment(self, namespace: str, manifest: dict) -> DeploymentInfo:
         raise NotImplementedError
 
@@ -80,10 +88,14 @@ class FakeClusterClient(ClusterClient):
     def __init__(self) -> None:
         self.deployments: dict[str, DeploymentInfo] = {}
         self.history: dict[str, list[dict]] = {}
+        self.namespaces: set[str] = set()
         self._pod_health: dict[str, bool] = {}  # pod name -> probes_ok
 
     def _key(self, namespace: str, name: str) -> str:
         return f"{namespace}/{name}"
+
+    def ensure_namespace(self, namespace: str) -> None:
+        self.namespaces.add(namespace)
 
     def apply_deployment(self, namespace: str, manifest: dict) -> DeploymentInfo:
         import hashlib
@@ -186,6 +198,19 @@ class RealClusterClient(ClusterClient):
             config.load_incluster_config()
         self.apps = client.AppsV1Api()
         self.core = client.CoreV1Api()
+
+    def ensure_namespace(self, namespace: str) -> None:
+        from kubernetes import client as k8s_client
+        from kubernetes.client.rest import ApiException
+
+        body = k8s_client.V1Namespace(
+            metadata=k8s_client.V1ObjectMeta(name=namespace)
+        )
+        try:
+            self.core.create_namespace(body)
+        except ApiException as exc:
+            if exc.status != 409:  # already exists — nothing to do
+                raise
 
     def apply_deployment(self, namespace: str, manifest: dict) -> DeploymentInfo:
         from kubernetes import client as k8s_client
